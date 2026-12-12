@@ -1,13 +1,13 @@
 //! Integer estimates for field income, attack denial, and extra income from rescue.
 //! These are bounded heuristics over legal observations, not optimal-play guarantees.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
+use crate::opponent::ThreatIndex;
 use arena_core::config::GameConfig;
-use arena_core::event::EventKind;
-use arena_core::geometry::{area2, ceil_integer_sqrt, dist2, point_on_segment, segments_intersect};
+use arena_core::geometry::{ceil_integer_sqrt, dist2};
 use arena_core::observe::{AgentPrivate, Observation, PortalPublic};
-use arena_core::types::{AgentId, Coord, Faction, LinkId, Owner, PortalId};
+use arena_core::types::{AgentId, Coord, Faction, LinkId, PortalId};
 
 use crate::common::owners;
 
@@ -113,8 +113,8 @@ pub fn travel_rounds_between(from: Coord, to: Coord, budget_cm: u32) -> u32 {
 
 /// The position view of `portal` in `obs` (portals are dense by map
 /// construction; `None` only for a caller-side id bug).
-fn view<'a>(obs: &'a Observation, portal: PortalId) -> Option<&'a PortalPublic> {
-    obs.portals.iter().find(|p| p.id == portal)
+fn view(obs: &Observation, portal: PortalId) -> Option<&PortalPublic> {
+    obs.portals.get(portal.0 as usize)
 }
 
 /// Minimum whole rounds any own agent needs to reach `portal` (u32::MAX
@@ -185,76 +185,6 @@ pub fn link_order_rounds(obs: &Observation, faction: Faction, candidate: &FieldC
         }
     }
     waiting
-}
-
-/// One pass over the public history: for every portal, the round of its
-/// most recent ownership change (CAPTURE or NEUTRALIZATION cascade) and
-/// the `(count, first round)` of CURRENT-LIFECYCLE enemy attacks inside
-/// the threat window. Lifecycle segmentation: an attack older than the
-/// portal's last ownership change belongs to a PREVIOUS lifecycle —
-/// recapture resets HP to `PORTAL_MAX_HP`, so those hits no longer
-/// threaten the current anchor (the 2026-09-05 action audit: a recaptured
-/// portal kept scoring positive defense value — and drawing full-HP
-/// zero-effect Recharges — off its pre-recapture attack events).
-struct ThreatIndex {
-    last_change: BTreeMap<PortalId, u32>,
-    /// portal -> (attack count in window and lifecycle, first such round).
-    sieges: BTreeMap<PortalId, (u32, u32)>,
-}
-
-impl ThreatIndex {
-    fn build(obs: &Observation, enemy: Faction, params: &ValueParams) -> ThreatIndex {
-        let mut index = ThreatIndex {
-            last_change: BTreeMap::new(),
-            sieges: BTreeMap::new(),
-        };
-        for event in obs.events.iter() {
-            match &event.kind {
-                EventKind::PortalCaptured { portal, .. }
-                | EventKind::PortalNeutralized { portal, .. } => {
-                    index.last_change.insert(*portal, event.round);
-                    // A new lifecycle starts: earlier attacks never count.
-                    index.sieges.remove(portal);
-                }
-                EventKind::PortalAttacked {
-                    faction, portal, ..
-                } if *faction == enemy
-                    && event.round < obs.round
-                    && obs.round - event.round <= params.threat_window_rounds
-                    && event.round > index.last_change.get(portal).copied().unwrap_or(0) =>
-                {
-                    let siege = index.sieges.entry(*portal).or_insert((0, event.round));
-                    siege.0 += 1;
-                    siege.1 = siege.1.min(event.round);
-                }
-                _ => {}
-            }
-        }
-        index
-    }
-
-    /// Whether `portal` took a current-lifecycle enemy attack inside the
-    /// threat window.
-    fn under_siege(&self, portal: PortalId) -> bool {
-        self.sieges.contains_key(&portal)
-    }
-}
-
-/// Loss-risk discount (rounds): every candidate vertex under recent enemy
-/// attack discounts `risk_rounds_per_threatened_vertex` rounds of income.
-pub fn risk_rounds(
-    obs: &Observation,
-    faction: Faction,
-    params: &ValueParams,
-    candidate: &FieldCandidate,
-) -> u32 {
-    let index = ThreatIndex::build(obs, faction.opposite(), params);
-    candidate
-        .vertices
-        .iter()
-        .filter(|&&vertex| index.under_siege(vertex))
-        .count() as u32
-        * params.risk_rounds_per_threatened_vertex
 }
 
 /// The income horizon at `round`: the remaining match length (this round
@@ -336,181 +266,21 @@ pub fn strike_value(
 // Field candidate generation
 // ---------------------------------------------------------------------
 
-/// Whether the canonical pair `(a, b)` is a buildable link for the faction
-/// that may build on `buildable`-or-neutral vertices — the frozen
-/// `search_triangle` edge definition: within the closed
-/// `MAX_LINK_DISTANCE`, no link on the pair, no third portal on the closed
-/// segment, and no crossing live link (shared endpoints exempt).
-fn edge_viable(
-    portals: &[PortalPublic],
-    links: &[arena_core::observe::LinkPublic],
-    link_ids: &BTreeSet<LinkId>,
-    max_link_distance_cm: u32,
-    a: PortalId,
-    b: PortalId,
-) -> bool {
-    let (Some(pa), Some(pb)) = (
-        portals.iter().find(|p| p.id == a),
-        portals.iter().find(|p| p.id == b),
-    ) else {
-        return false;
-    };
-    if a == b {
-        return false;
-    }
-    let max2 = (max_link_distance_cm as i64) * (max_link_distance_cm as i64);
-    if dist2(pa.position, pb.position) > max2 {
-        return false;
-    }
-    if link_ids.contains(&LinkId::new(a, b).expect("distinct pair")) {
-        return false;
-    }
-    if portals
-        .iter()
-        .any(|p| p.id != a && p.id != b && point_on_segment(p.position, pa.position, pb.position))
-    {
-        return false;
-    }
-    !links.iter().any(|link| {
-        let (Some(u), Some(v)) = (
-            portals.iter().find(|p| p.id == link.id.min),
-            portals.iter().find(|p| p.id == link.id.max),
-        ) else {
-            return false;
-        };
-        let shared = link.id.contains(a) || link.id.contains(b);
-        !shared && segments_intersect(pa.position, pb.position, u.position, v.position)
-    })
-}
-
-/// Every viable candidate triangle over vertices the `buildable` faction
-/// may use (own-or-neutral from its perspective), with exact `area2`.
-/// Deterministic: ascending vertex triples in enumeration order.
-fn candidate_triples(
-    portals: &[PortalPublic],
-    links: &[arena_core::observe::LinkPublic],
-    buildable: Owner,
-    max_link_distance_cm: u32,
-) -> Vec<([PortalId; 3], u64)> {
-    let link_ids: BTreeSet<LinkId> = links.iter().map(|l| l.id).collect();
-    let reusable: BTreeSet<LinkId> = links
-        .iter()
-        .filter(|link| owners(link.faction).0 == buildable)
-        .map(|link| link.id)
-        .collect();
-    let eligible: Vec<PortalId> = portals
-        .iter()
-        .filter(|p| p.owner == Owner::Neutral || p.owner == buildable)
-        .map(|p| p.id)
-        .collect();
-    let eligible_set: BTreeSet<PortalId> = eligible.iter().copied().collect();
-
-    // Adjacency over buildable pairs (each pair enumerated once, a < b).
-    let mut adjacency: std::collections::BTreeMap<PortalId, BTreeSet<PortalId>> =
-        std::collections::BTreeMap::new();
-    for (index, &a) in eligible.iter().enumerate() {
-        for &b in eligible.iter().skip(index + 1) {
-            if reusable.contains(&LinkId::new(a, b).unwrap())
-                || edge_viable(portals, links, &link_ids, max_link_distance_cm, a, b)
-            {
-                adjacency.entry(a).or_default().insert(b);
-                adjacency.entry(b).or_default().insert(a);
-            }
-        }
-    }
-
-    let position = |id: PortalId| -> Coord {
-        portals
-            .iter()
-            .find(|p| p.id == id)
-            .expect("dense portal ids")
-            .position
-    };
-    let mut triples = Vec::new();
-    for (&a, neighbors) in adjacency.iter() {
-        for &b in neighbors
-            .iter()
-            .filter(|b| eligible_set.contains(b) && **b > a)
-        {
-            let common: Vec<PortalId> = neighbors
-                .iter()
-                .filter(|c| **c > b && adjacency.get(c).is_some_and(|n| n.contains(&b)))
-                .copied()
-                .collect();
-            for c in common {
-                if [
-                    LinkId::new(a, b).unwrap(),
-                    LinkId::new(a, c).unwrap(),
-                    LinkId::new(b, c).unwrap(),
-                ]
-                .iter()
-                .all(|link| reusable.contains(link))
-                {
-                    continue;
-                }
-                let area = area2(position(a), position(b), position(c));
-                if area > 0 {
-                    triples.push(([a, b, c], area));
-                }
-            }
-        }
-    }
-    triples
-}
-
-/// This round's viable own-faction field candidates for `faction`, ranked
-/// by existing own-edge count, then `area2` descending and triple, and
-/// truncated to `params.max_field_candidates` (the compute bound of plan
-/// section 15; value ranking happens in [`rank_field_candidates`]).
-pub fn field_candidates(
-    obs: &Observation,
-    faction: Faction,
-    cfg: &GameConfig,
-    params: &ValueParams,
-) -> Vec<FieldCandidate> {
-    let (own, _) = owners(faction);
-    let mut candidates: Vec<FieldCandidate> =
-        candidate_triples(&obs.portals, &obs.links, own, cfg.max_link_distance_cm)
-            .into_iter()
-            .map(|(vertices, area2)| FieldCandidate { vertices, area2 })
-            .collect();
-    let own_links: BTreeSet<_> = obs
-        .links
-        .iter()
-        .filter(|link| link.faction == faction)
-        .map(|link| link.id)
-        .collect();
-    candidates.sort_by_cached_key(|candidate| {
-        let [a, b, c] = candidate.vertices;
-        let completed = [(a, b), (a, c), (b, c)]
-            .into_iter()
-            .filter(|&(s, t)| own_links.contains(&LinkId::new(s, t).unwrap()))
-            .count();
-        (
-            std::cmp::Reverse(completed),
-            std::cmp::Reverse(candidate.area2),
-            candidate.vertices,
-        )
-    });
-    candidates.truncate(params.max_field_candidates);
-    candidates
-}
-
-/// Full value ranking of [`field_candidates`] for `faction`: every
-/// candidate scored by [`field_value`], sorted value-descending with
-/// ascending-triple tie-breaks. A pure function of the observation —
-/// equal observations rank identically.
+/// Rank the shortlisted fields by expected income and break ties by vertex IDs.
 pub fn rank_field_candidates(
+    geometry: &crate::geometry::LinkGeometry,
+    threats: &ThreatIndex,
     obs: &Observation,
     faction: Faction,
     cfg: &GameConfig,
     params: &ValueParams,
 ) -> Vec<(i64, FieldCandidate)> {
-    let mut ranked: Vec<(i64, FieldCandidate)> = field_candidates(obs, faction, cfg, params)
+    let mut ranked: Vec<(i64, FieldCandidate)> = geometry
+        .field_candidates(obs, faction, params.max_field_candidates)
         .into_iter()
         .map(|candidate| {
             (
-                field_value(obs, faction, cfg, params, &candidate),
+                field_value(obs, faction, cfg, params, threats, &candidate),
                 candidate,
             )
         })
@@ -533,7 +303,7 @@ pub fn rank_field_candidates(
 ///   keys;
 /// - link ordering ([`link_order_rounds`]): link pairs waiting on
 ///   captures;
-/// - loss risk ([`risk_rounds`]): income-rounds discounted per vertex
+/// - loss risk: income-rounds discounted per vertex
 ///   under recent enemy attack (public event history).
 ///
 /// May be negative: a candidate whose setup outlasts its horizon destroys
@@ -543,8 +313,15 @@ pub fn field_value(
     faction: Faction,
     cfg: &GameConfig,
     params: &ValueParams,
+    threats: &ThreatIndex,
     candidate: &FieldCandidate,
 ) -> i64 {
+    let risk = candidate
+        .vertices
+        .iter()
+        .filter(|&&v| threats.under_siege(v))
+        .count() as u32
+        * params.risk_rounds_per_threatened_vertex;
     let horizon = horizon_rounds(cfg, obs.round, params) as i64;
     let [a, b, c] = candidate.vertices;
     let pending: Vec<_> = [(a, b), (a, c), (b, c)]
@@ -577,7 +354,7 @@ pub fn field_value(
         if let Some(delay) = delay {
             let saved_rounds = horizon
                 .saturating_sub(delay as i64)
-                .saturating_sub(risk_rounds(obs, faction, params, candidate) as i64);
+                .saturating_sub(risk as i64);
             return sat_i64(candidate.area2 as i128 * saved_rounds as i128);
         }
     }
@@ -585,109 +362,29 @@ pub fn field_value(
         travel_rounds_to_triangle(obs, cfg, &candidate.vertices),
         key_rounds(obs, faction, cfg, candidate),
         link_order_rounds(obs, faction, candidate),
-        risk_rounds(obs, faction, params, candidate),
+        risk,
     ]
     .iter()
     .fold(0i64, |sum, rounds| sum.saturating_add(*rounds as i64));
     sat_i64(candidate.area2 as i128 * horizon.saturating_sub(setup) as i128)
 }
 
-/// The enemy portal's contribution to enemy income that dies with it:
-/// every enemy field anchored on the portal, times the horizon
-/// (score2-equivalents; the denial term of [`attack_value`]).
-fn preventable_income(
-    obs: &Observation,
-    enemy: Faction,
-    horizon_rounds: u32,
-    portal: PortalId,
-) -> u128 {
-    obs.fields
-        .iter()
-        .filter(|field| field.faction == enemy && field.id.contains(portal))
-        .map(|field| field.area2 as u128 * horizon_rounds as u128)
-        .sum()
-}
-
-/// The best own candidate triangle `faction` could build through `portal`
-/// (its capture gain potential), over own-or-neutral other vertices with
-/// viable pairs. Zero when the portal unlocks nothing.
-pub fn best_own_triangle_through(
-    obs: &Observation,
-    faction: Faction,
-    cfg: &GameConfig,
-    portal: PortalId,
-) -> u64 {
-    let (own, _) = owners(faction);
-    let Some(target) = view(obs, portal) else {
-        return 0;
-    };
-    let _ = target;
-    let link_ids: BTreeSet<LinkId> = obs.links.iter().map(|l| l.id).collect();
-    let others: Vec<PortalId> = obs
-        .portals
-        .iter()
-        .filter(|p| p.id != portal && (p.owner == Owner::Neutral || p.owner == own))
-        .map(|p| p.id)
-        .collect();
-    let position = |id: PortalId| -> Coord {
-        obs.portals
-            .iter()
-            .find(|p| p.id == id)
-            .expect("dense portal ids")
-            .position
-    };
-    let mut best = 0u64;
-    for (index, &x) in others.iter().enumerate() {
-        for &y in others.iter().skip(index + 1) {
-            let (px, py, pp) = (position(x), position(y), position(portal));
-            // Cheap necessary conditions first; full edge viability after.
-            if dist2(pp, px) > (cfg.max_link_distance_cm as i64).pow(2)
-                || dist2(pp, py) > (cfg.max_link_distance_cm as i64).pow(2)
-                || dist2(px, py) > (cfg.max_link_distance_cm as i64).pow(2)
-            {
-                continue;
-            }
-            let viable = edge_viable(
-                &obs.portals,
-                &obs.links,
-                &link_ids,
-                cfg.max_link_distance_cm,
-                portal,
-                x,
-            ) && edge_viable(
-                &obs.portals,
-                &obs.links,
-                &link_ids,
-                cfg.max_link_distance_cm,
-                portal,
-                y,
-            ) && edge_viable(
-                &obs.portals,
-                &obs.links,
-                &link_ids,
-                cfg.max_link_distance_cm,
-                x,
-                y,
-            );
-            if viable {
-                best = best.max(area2(pp, px, py));
-            }
-        }
-    }
-    best
-}
-
-/// Income denied or unlocked for each round after neutralization. The
-/// overlay uses the actual strike's completion time and total travel cost.
+/// Income denied or unlocked for each round after neutralization.
 pub fn attack_income_per_round(
     obs: &Observation,
     faction: Faction,
-    cfg: &GameConfig,
+    geometry: &crate::geometry::LinkGeometry,
     params: &ValueParams,
     portal: PortalId,
 ) -> u128 {
-    preventable_income(obs, faction.opposite(), 1, portal)
-        + best_own_triangle_through(obs, faction, cfg, portal) as u128
+    let denied: u128 = obs
+        .fields
+        .iter()
+        .filter(|field| field.faction == faction.opposite() && field.id.contains(portal))
+        .map(|field| field.area2 as u128)
+        .sum();
+    denied
+        + geometry.capture_area(obs, faction, portal) as u128
             * params.capture_gain_share_permille as u128
             / 1000
 }
@@ -702,7 +399,7 @@ pub struct DefenseModel<'a> {
     cfg: &'a GameConfig,
     params: &'a ValueParams,
     economy: &'a Economy,
-    threats: ThreatIndex,
+    threats: &'a ThreatIndex,
 }
 
 impl<'a> DefenseModel<'a> {
@@ -712,6 +409,7 @@ impl<'a> DefenseModel<'a> {
         cfg: &'a GameConfig,
         params: &'a ValueParams,
         economy: &'a Economy,
+        threats: &'a ThreatIndex,
     ) -> Self {
         Self {
             obs,
@@ -719,7 +417,7 @@ impl<'a> DefenseModel<'a> {
             cfg,
             params,
             economy,
-            threats: ThreatIndex::build(obs, faction.opposite(), params),
+            threats,
         }
     }
 
@@ -769,23 +467,9 @@ impl<'a> DefenseModel<'a> {
         // Credit only the extra lifetime bought by THIS Recharge. Under
         // observed pressure use its settled damage rate; a damaged, quiet
         // anchor uses one attack per round as a conservative reserve value.
-        let (hits, elapsed) = self
+        let damage = self
             .threats
-            .sieges
-            .get(&portal)
-            .map_or((1, 1), |&(hits, first)| {
-                (
-                    hits,
-                    self.obs
-                        .round
-                        .saturating_sub(first)
-                        .min(self.params.threat_window_rounds)
-                        .max(1),
-                )
-            });
-        let damage = (hits as u128 * self.cfg.attack_damage.max(1) as u128)
-            .div_ceil(elapsed as u128)
-            .max(1);
+            .damage_per_round(portal, self.obs.round, self.cfg.attack_damage);
         let arrival_hp = (target.hp as u128).saturating_sub(damage * delay as u128);
         if arrival_hp == 0 {
             return 0;
@@ -878,23 +562,9 @@ impl<'a> DefenseModel<'a> {
         if area == 0 {
             return 0;
         }
-        let (hits, elapsed) = self
+        let damage = self
             .threats
-            .sieges
-            .get(&portal)
-            .map_or((1, 1), |&(hits, first)| {
-                (
-                    hits,
-                    self.obs
-                        .round
-                        .saturating_sub(first)
-                        .min(self.params.threat_window_rounds)
-                        .max(1),
-                )
-            });
-        let damage = (hits as u128 * self.cfg.attack_damage as u128)
-            .div_ceil(elapsed as u128)
-            .max(1);
+            .damage_per_round(portal, self.obs.round, self.cfg.attack_damage);
         let own_first = (self.obs.round % 2 == 1) == (self.faction == Faction::Enl);
         if !own_first && self.threats.under_siege(portal) && target.hp <= self.cfg.attack_damage {
             return 0;
@@ -1000,10 +670,14 @@ mod tests {
     fn horizon_never_reaches_zero_before_settlement() {
         let cfg = GameConfig::default();
         let mut params = ValueParams::default();
-        params.horizon_cap_rounds = 1000; // above the remaining match
-        assert_eq!(horizon_rounds(&cfg, 1, &params), 500);
-        assert_eq!(horizon_rounds(&cfg, 500, &params), 1);
-        assert_eq!(horizon_rounds(&cfg, 501, &params), 1, "saturates, never 0");
+        params.horizon_cap_rounds = cfg.total_rounds + 1;
+        assert_eq!(horizon_rounds(&cfg, 1, &params), cfg.total_rounds);
+        assert_eq!(horizon_rounds(&cfg, cfg.total_rounds, &params), 1);
+        assert_eq!(
+            horizon_rounds(&cfg, cfg.total_rounds + 1, &params),
+            1,
+            "saturates, never 0"
+        );
         params.horizon_cap_rounds = 3;
         assert_eq!(horizon_rounds(&cfg, 1, &params), 3);
     }

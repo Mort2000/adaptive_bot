@@ -10,24 +10,17 @@ use crate::attack::attack_overlay;
 use crate::build::{BuilderCore, CoreParams};
 use crate::common;
 use crate::defense::{defense_overlay, merge_requests};
-use crate::opponent::{OpponentModel, OpponentParams};
 
 /// The Alpha reference strategy, extracted from Adaptive r2.6.
 /// Owns match-local memory; receives only the legal faction observation.
 pub struct Adaptive {
     core: BuilderCore,
-    opponent: OpponentModel,
 }
 
 impl Adaptive {
     pub fn new(faction: Faction, seed: u64, config: &GameConfig) -> Self {
-        let params = CoreParams {
-            supply_reserve_recharges: 5,
-            ..CoreParams::default()
-        };
         Self {
-            core: BuilderCore::new(faction, seed, config, params),
-            opponent: OpponentModel::new(OpponentParams::default(), faction.opposite()),
+            core: BuilderCore::new(faction, seed, config, CoreParams::default()),
         }
     }
 
@@ -37,21 +30,19 @@ impl Adaptive {
         map: &MapDefinition,
         roster: &[AgentId],
     ) -> Vec<(AgentId, Coord)> {
-        let config = *self.core.cfg();
-        self.core.choose_spawns(&config, map, roster)
+        self.core.choose_spawns(map, roster)
     }
 
     /// Produce ordered per-agent command streams for one round.
     pub fn submit_round(&mut self, obs: &Observation) -> Vec<AgentSubmission> {
         self.core.refresh(obs);
-        self.opponent.update(obs);
         let mut requests = if self.core.active().is_some() {
             self.core.build_requests(obs)
         } else {
             self.core.fallback_requests(obs)
         };
         let endgame = obs.round as u64 * 1000 / self.core.cfg().total_rounds.max(1) as u64 >= 850;
-        if self.opponent.any_threat(obs) || endgame {
+        if self.core.threats.any_threat || endgame {
             merge_requests(&mut requests, defense_overlay(&self.core, obs, 2));
         }
         merge_requests(&mut requests, attack_overlay(&self.core, obs, 1000));

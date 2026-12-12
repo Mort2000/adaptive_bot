@@ -1,23 +1,25 @@
 # Adaptive Alpha 参考选手
 
-这是独立的参赛程序仓库，也是 Alpha 测试的蓝军基线。仅保留 Adaptive r2.6：从开局起同时考虑建设、反攻与按需防守，包含组合动作和低库存补采。它来自现有评估中战绩最好的混合策略，但仍是启发式参考实现，不代表最优策略。
+Adaptive 是供选手开发和对战的参考实现。它沿用 r2.6 的启发式策略，从开局就同时考虑建设、反攻与按需防守，并支持组合动作和低库存补采。
 
 ## 构建与运行
 
-需要 Linux 和 Rust 1.98.0。将官方 `server` 仓与本仓放在同一 `ingress` 目录下，目录名分别为 `server`、`bot`。两者有独立的 Git 仓、Cargo.toml 和 Cargo.lock；本仓通过相对路径依赖官方 SDK 与游戏类型，不属于 server 的 Cargo workspace。
+需要 Linux 和 Rust 1.98.0。将官方 `server` 和本仓 `adaptive_bot` 放在同一目录下。本仓通过相对路径依赖官方 SDK 与游戏类型，可以独立构建和测试。
 
-从本仓执行：
+从本仓运行两场自对战，第二场交换阵营。
 
 ```sh
 cargo build --release --locked
 cargo test --release --locked
 cargo build --release --locked --manifest-path ../server/Cargo.toml
-../server/scripts/run-external-match.sh --client "$PWD/target/release/adaptive-bot" --match-id adaptive-demo --export dev
+../server/target/release/arena-runner tournament --out runs/adaptive-demo \
+  --client "$PWD/target/release/adaptive-bot" --client "$PWD/target/release/adaptive-bot" \
+  --matches 2 --maps 1 --seed 12648430
 ```
 
-脚本同时启动服务器与两个本 Bot 进程，运行默认 500 轮，产物写入 `../server/runs/external/adaptive-demo/`。每次使用新的 match id。回放也可直接交给 [Tactical Replay](../server/viewer/app/README.md) 打开。
+每次运行需指定新的输出目录。用 [Tactical Replay](../server/viewer/app/README.md) 打开其中的 `.iarp` 回放。
 
-默认规则为 **20 HP／1 Supply 充电、1500 m 最大链距**。策略始终读取服务器提供的 `GameConfig`，不在客户端硬编码这两项规则。开发时可用 `--rounds 50` 缩短比赛；`--config fast` 将决策窗口压到 40 ms，仅适合协议冒烟，不能用于评价本策略的能力。
+当前[默认配置](../server/docs/spec/rules/06-configuration.md)为 800 轮、120 个 Portal、8000 m 最大链距。策略读取服务端下发的 `GameConfig`。开发时可用 `--rounds 50` 缩短比赛。`--fast` 将决策窗口压到 40 ms，仅用于协议冒烟。
 
 客户端启动接口是两个位置参数：
 
@@ -25,7 +27,7 @@ cargo build --release --locked --manifest-path ../server/Cargo.toml
 target/release/adaptive-bot <server-socket> <十进制无符号种子>
 ```
 
-阵营由服务器分配。两方必须在握手窗口内连接，日常使用比赛脚本或调度器统一启动。程序正常结束时输出双方得分；启动／SDK 错误退出码为 2，比赛中止为 3。
+阵营由服务器分配。两方必须在握手窗口内连接，日常使用调度器统一启动。程序正常结束时输出双方得分；启动／SDK 错误退出码为 2，比赛中止为 3。
 
 ## 与另一个选手对战
 
@@ -33,8 +35,8 @@ target/release/adaptive-bot <server-socket> <十进制无符号种子>
 
 ```sh
 target/release/arena-runner tournament --out runs/alpha-duel \
-  --client ../bot/target/release/adaptive-bot --client /absolute/path/to/your-bot \
-  --matches 2 --maps 1 --rounds 500 --seed 12648430 \
+  --client ../adaptive_bot/target/release/adaptive-bot --client /absolute/path/to/your-bot \
+  --matches 2 --maps 1 --rounds 800 --seed 12648430 \
   --sandbox target/release/sandbox-runner
 ```
 
@@ -60,14 +62,16 @@ target/release/arena-runner tournament --out runs/alpha-duel \
 | [src/attack.rs](src/attack.rs)、[src/defense.rs](src/defense.rs) | 生成攻击／防守候选，共用建设分配器 |
 | [src/value.rs](src/value.rs) | 按到达时间、场收入、威胁和资源估计任务价值 |
 | [src/compound.rs](src/compound.rs) | 在合法顺序和预算内组合 Recharge／Attack 与 Move／Link／Hack，安排低库存补采 |
-| [src/sample.rs](src/sample.rs)、[src/common.rs](src/common.rs) | 有界几何搜索、冷却记忆、合法动作辅助 |
+| [src/geometry.rs](src/geometry.rs) | 维护连线可行性，筛选建场候选，估算夺点后可建的最大场 |
+| [src/sample.rs](src/sample.rs)、[src/common.rs](src/common.rs) | 相近分值抽样、冷却记忆、合法动作辅助 |
 | [src/opponent.rs](src/opponent.rs)、[src/rng.rs](src/rng.rs) | 公开事件推断与可复现随机流 |
 
 ```plantuml
 @startuml
 start
 :SDK 提供本阵营 Observation;
-:更新建场计划与已结算的敌方威胁;
+:更新连线状态与近期威胁;
+:复核主副建场计划，按需重新搜索;
 :生成建设、进攻、按需防守候选;
 :共享预约板分配人员并复核协作队伍;
 :合并兼容辅助动作与补采;
@@ -80,6 +84,14 @@ stop
 编写自己的策略时，可保留 `main.rs` 的连接方式及 `client.rs` 的 SDK 调用，只替换策略决策部分。最小的策略接口只有初始化、选择出生点、根据 `Observation` 返回有序动作流；其余模块是 Adaptive 的具体实现，不是 SDK 的接入要求。
 
 每场必须创建新的策略实例，让同一个实例从出生选择持续运行到终局。只读取己方合法观察；不要用完整回放或敌方私有状态参与决策。一个 Agent 的主动作每轮只有一个，辅助动作仍受移动、命令条数、冷却、资源和结算顺序限制。SDK 提交按实际到达时间分桶，离线测试中设置的虚拟 bucket 不会随客户端提交发送。
+
+## 如何控制搜索开销
+
+- 出生时用地图和配置筛掉超距或穿过第三个 Portal 的连线。场上 Link 变化时重新检查交叉和占用。每次选择顶点时读取最新归属，避免把易主的 Portal 当成己方据点。
+- 主副计划需要同时更新时只搜索一次。枚举三角形时优先复用己方已有边，其次比较面积，最后按顶点编号打破平局。只保留前 `ValueParams::max_field_candidates` 个候选（默认 24 个）做详细估值。
+- 攻击估值复用同一张连线表。建设和防守共用本轮的威胁统计，仅读取最近窗口内的公开事件。
+
+连线表的空间开销随 Portal 数量平方增长。候选上限限制了内存和详细估值次数，密集地图仍可能需要枚举全部三角形。
 
 ## 能力边界与来源
 

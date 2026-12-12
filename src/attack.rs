@@ -2,7 +2,7 @@
 use crate::build::BuilderCore;
 use crate::common;
 use crate::tasks::{Task, TaskRequest};
-use crate::value::{AttackArrival, attack_income_per_round, attacks_needed, strike_value};
+use crate::value::{AttackArrival, attacks_needed, strike_value};
 use arena_core::observe::Observation;
 use arena_core::types::AgentId;
 use std::collections::BTreeMap;
@@ -28,8 +28,7 @@ pub fn attack_overlay(
     let mut best_value = 0i128;
     for target in obs.portals.iter().filter(|p| p.owner == enemy_owner) {
         let needed = attacks_needed(target.hp, cfg).max(1);
-        let income =
-            attack_income_per_round(obs, core.faction(), cfg, &core.params().value, target.id);
+        let income = core.attack_income(obs, target.id);
         if income == 0 {
             continue;
         }

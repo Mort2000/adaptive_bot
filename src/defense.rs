@@ -1,7 +1,6 @@
 //! Rank single-agent and coordinated rescues by extra settled field income.
 use crate::build::BuilderCore;
 use crate::tasks::{Task, TaskRequest};
-use crate::value::DefenseModel;
 use arena_core::observe::Observation;
 use arena_core::types::{AgentId, PortalId};
 use std::collections::BTreeMap;
@@ -15,9 +14,8 @@ pub fn defense_overlay(
     if cap == 0 {
         return requests;
     }
-    let params = core.params();
     let economy = core.economy(obs);
-    let model = DefenseModel::new(obs, core.faction(), core.cfg(), &params.value, &economy);
+    let model = core.defense_model(obs, &economy);
     struct Rescue {
         priority: i64,
         portal: PortalId,

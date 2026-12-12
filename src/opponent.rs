@@ -1,115 +1,100 @@
-//! Recent enemy attack pressure inferred only from public events.
-
-use std::collections::BTreeMap;
+//! Recent public attacks, shared by construction and defense.
+use std::collections::{BTreeMap, BTreeSet};
 
 use arena_core::event::{Event, EventKind};
-use arena_core::observe::Observation;
 use arena_core::types::{Faction, PortalId};
 
-/// Recent attack window and pressure bound.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct OpponentParams {
-    /// How recent (rounds, inclusive) an enemy attack counts as pressure
-    /// on a portal.
-    pub threat_window_rounds: u32,
-    /// Saturation cap of per-portal pressure (bounds the estimate; more
-    /// attacks inside the window still read as this cap).
-    pub pressure_cap_per_portal: u32,
+#[derive(Default)]
+pub struct ThreatIndex {
+    pub any_threat: bool,
+    // Portal -> (hits since the last ownership change, first hit round).
+    sieges: BTreeMap<PortalId, (u32, u32)>,
 }
 
-impl Default for OpponentParams {
-    fn default() -> Self {
-        OpponentParams {
-            threat_window_rounds: 8,
-            pressure_cap_per_portal: 5,
-        }
-    }
-}
-
-/// The model state over one faction's public history. Constructed per
-/// policy instance (one enemy faction per match side); `update` consumes
-/// only events the observation has not shown yet (by `seq`), so repeated
-/// observations are idempotent and incremental.
-#[derive(Debug)]
-pub struct OpponentModel {
-    params: OpponentParams,
-    enemy: Faction,
-    /// Highest event `seq` already consumed.
-    last_seq_seen: u64,
-    /// Raw `(round, seq)` of every retained enemy attack, per portal.
-    attacks: BTreeMap<PortalId, Vec<(u32, u64)>>,
-}
-
-impl OpponentModel {
-    pub fn new(params: OpponentParams, enemy: Faction) -> Self {
-        OpponentModel {
-            params,
-            enemy,
-            last_seq_seen: 0,
-            attacks: BTreeMap::new(),
-        }
-    }
-
-    /// Consumes the NEW public events of `obs` (by `seq`) and prunes raw
-    /// entries outside the attack window of `obs.round` (memory is bounded by
-    /// the window sizes). A pure function of the event history prefix:
-    /// deterministic and idempotent for repeated observations.
-    pub fn update(&mut self, obs: &Observation) {
-        let keep_from = obs.round.saturating_sub(self.params.threat_window_rounds);
-        let mut fresh: Vec<&Event> = obs
-            .events
-            .iter()
-            .filter(|event| event.seq >= self.last_seq_seen)
-            .collect();
-        fresh.sort_by_key(|event| event.seq);
-        for event in fresh {
-            self.last_seq_seen = self.last_seq_seen.max(event.seq + 1);
-            match &event.kind {
+impl ThreatIndex {
+    pub fn build(events: &[Event], round: u32, enemy: Faction, window: u32) -> Self {
+        let mut index = Self::default();
+        let mut last_change = BTreeMap::new();
+        let mut attacked = BTreeSet::new();
+        // The observation contains the full, chronological event history.
+        let start = events.partition_point(|e| e.round < round.saturating_sub(window));
+        for event in &events[start..] {
+            match event.kind {
                 EventKind::PortalCaptured { portal, .. }
                 | EventKind::PortalNeutralized { portal, .. } => {
-                    self.attacks.remove(portal);
+                    last_change.insert(portal, event.round);
+                    attacked.remove(&portal);
+                    index.sieges.remove(&portal);
                 }
                 EventKind::PortalAttacked {
                     faction, portal, ..
-                } if *faction == self.enemy => {
-                    self.attacks
-                        .entry(*portal)
-                        .or_default()
-                        .push((event.round, event.seq));
+                } if faction == enemy && event.round < round => {
+                    // A hit after a capture triggers defense immediately, but
+                    // only full rounds of ownership count toward damage rate.
+                    attacked.insert(portal);
+                    if last_change.get(&portal) != Some(&event.round) {
+                        index.sieges.entry(portal).or_insert((0, event.round)).0 += 1;
+                    }
                 }
                 _ => {}
             }
         }
-        let prune = |map: &mut BTreeMap<PortalId, Vec<(u32, u64)>>| {
-            map.retain(|_, rounds| {
-                rounds.retain(|&(round, _)| round >= keep_from);
-                !rounds.is_empty()
-            });
-        };
-        prune(&mut self.attacks);
+        index.any_threat = !attacked.is_empty();
+        index
     }
 
-    /// Enemy attack pressure on `portal` (count of in-window attacks,
-    /// capped): the threat estimate used to enable defense candidates.
-    pub fn pressure(&self, obs: &Observation, portal: PortalId) -> u32 {
-        self.attacks
+    pub fn under_siege(&self, portal: PortalId) -> bool {
+        self.sieges.contains_key(&portal)
+    }
+
+    /// Assume one hit per round for a damaged but quiet anchor.
+    pub fn damage_per_round(&self, portal: PortalId, round: u32, attack_damage: u32) -> u128 {
+        let (hits, elapsed) = self
+            .sieges
             .get(&portal)
-            .map(|rounds| {
-                rounds
-                    .iter()
-                    .filter(|&&(round, _)| {
-                        round < obs.round && obs.round - round <= self.params.threat_window_rounds
-                    })
-                    .count() as u32
-            })
-            .unwrap_or(0)
-            .min(self.params.pressure_cap_per_portal)
+            .map_or((1, 1), |&(hits, first)| (hits, round - first));
+        (hits as u128 * attack_damage as u128)
+            .div_ceil(elapsed as u128)
+            .max(1)
     }
+}
 
-    /// Whether any portal is currently under enemy pressure.
-    pub fn any_threat(&self, obs: &Observation) -> bool {
-        self.attacks
-            .keys()
-            .any(|portal| self.pressure(obs, *portal) > 0)
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arena_core::types::AgentId;
+
+    #[test]
+    fn pressure_expires_and_recapture_resets_damage() {
+        let enemy = Faction::Res;
+        let portal = PortalId(0);
+        let hit = Event {
+            seq: 0,
+            round: 4,
+            kind: EventKind::PortalAttacked {
+                faction: enemy,
+                agent_id: AgentId(1),
+                portal,
+                damage: 20,
+                hp_after: 80,
+            },
+        };
+        let capture = Event {
+            seq: 1,
+            round: 5,
+            kind: EventKind::PortalCaptured {
+                faction: Faction::Enl,
+                agent_id: AgentId(0),
+                portal,
+            },
+        };
+        let events = [hit, capture];
+        let active = ThreatIndex::build(&events[..1], 6, enemy, 2);
+        assert!(active.any_threat);
+        assert_eq!(active.damage_per_round(portal, 6, 20), 10);
+        assert!(!ThreatIndex::build(&events[..1], 7, enemy, 2).any_threat);
+        let reset = ThreatIndex::build(&events, 6, enemy, 2);
+        assert!(!reset.any_threat);
+        assert!(!reset.under_siege(portal));
     }
 }

@@ -8,6 +8,7 @@ mod client;
 mod common;
 mod compound;
 mod defense;
+mod geometry;
 mod opponent;
 mod rng;
 mod sample;

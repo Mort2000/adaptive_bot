@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use arena_core::config::GameConfig;
 use arena_core::geometry::{
-    ceil_integer_sqrt, dist2, point_on_segment, segments_intersect, within_closed_range,
+    ceil_integer_sqrt, point_on_segment, segments_intersect, within_closed_range,
 };
 use arena_core::harness::AgentSubmission;
 use arena_core::observe::{AgentPrivate, Observation, PortalPublic};
@@ -271,10 +271,7 @@ pub fn submission(agent: AgentId, commands: Vec<Command>) -> AgentSubmission {
 /// Looks one portal up by id (observation portals are dense by map
 /// construction, so a `None` is a bot-side bug).
 pub fn portal(obs: &Observation, id: PortalId) -> &PortalPublic {
-    obs.portals
-        .iter()
-        .find(|p| p.id == id)
-        .expect("portal id comes from the same observation")
+    &obs.portals[id.0 as usize]
 }
 
 /// Full pre-flight legality check of `LINK(source -> target)` against the
@@ -294,10 +291,10 @@ pub fn link_is_legal(
     source: PortalId,
     target: PortalId,
 ) -> bool {
-    let Some(s) = obs.portals.iter().find(|p| p.id == source) else {
+    let Some(s) = obs.portals.get(source.0 as usize) else {
         return false;
     };
-    let Some(t) = obs.portals.iter().find(|p| p.id == target) else {
+    let Some(t) = obs.portals.get(target.0 as usize) else {
         return false;
     };
     if source == target || s.owner != own || t.owner != own {
@@ -309,32 +306,36 @@ pub fn link_is_legal(
     if keys.get(&target).copied().unwrap_or(0) < 1 {
         return false;
     }
-    let max2 = (cfg.max_link_distance_cm as i64) * (cfg.max_link_distance_cm as i64);
-    if dist2(s.position, t.position) > max2 {
-        return false;
-    }
-    let Some(link_id) = arena_core::types::LinkId::new(source, target) else {
+    map_allows_link(obs, cfg, s, t) && links_allow_path(obs, s, t)
+}
+
+/// The range and third-portal checks are fixed for the entire match.
+pub fn map_allows_link(
+    obs: &Observation,
+    cfg: &GameConfig,
+    s: &PortalPublic,
+    t: &PortalPublic,
+) -> bool {
+    in_range(s.position, t.position, cfg.max_link_distance_cm)
+        && !obs.portals.iter().any(|p| {
+            p.id != s.id && p.id != t.id && point_on_segment(p.position, s.position, t.position)
+        })
+}
+
+/// Shared endpoints are allowed, duplicate links and crossings are not.
+pub fn links_allow_path(obs: &Observation, s: &PortalPublic, t: &PortalPublic) -> bool {
+    let Some(id) = arena_core::types::LinkId::new(s.id, t.id) else {
         return false;
     };
-    if obs.links.iter().any(|l| l.id == link_id) {
-        return false;
-    }
-    // No third portal on the closed segment (endpoints exempt).
-    if obs.portals.iter().any(|p| {
-        p.id != source && p.id != target && point_on_segment(p.position, s.position, t.position)
-    }) {
-        return false;
-    }
-    // No illegal intersection with an existing link (shared endpoints are
-    // exempt, D39).
-    !obs.links.iter().any(|l| {
-        let (Some(u), Some(v)) = (
-            obs.portals.iter().find(|p| p.id == l.id.min),
-            obs.portals.iter().find(|p| p.id == l.id.max),
-        ) else {
-            return false;
-        };
-        let shared = l.id.contains(source) || l.id.contains(target);
-        !shared && segments_intersect(s.position, t.position, u.position, v.position)
+    !obs.links.iter().any(|link| {
+        link.id == id
+            || (!link.id.contains(s.id)
+                && !link.id.contains(t.id)
+                && segments_intersect(
+                    s.position,
+                    t.position,
+                    portal(obs, link.id.min).position,
+                    portal(obs, link.id.max).position,
+                ))
     })
 }

@@ -13,9 +13,7 @@ use crate::common::{self, CommandList, HackLedger, in_range, owners, step_toward
 use crate::rng::BotRng;
 use crate::sample::pick_near_equal;
 use crate::tasks::{Task, TaskBoard, TaskRequest, allocate, allocate_compatible};
-use crate::value::{
-    Economy, FieldCandidate, ValueParams, field_candidates, field_value, rank_field_candidates,
-};
+use crate::value::{Economy, FieldCandidate, ValueParams, field_value, rank_field_candidates};
 
 /// Heuristic parameters for planning, tie breaks, and replenishment.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -54,19 +52,10 @@ impl Default for CoreParams {
             fallback_priority: 1,
             spawn_jitter_cm: 1_000,
             second_plan_discount_permille: 750,
-            supply_reserve_recharges: 0,
+            supply_reserve_recharges: 5,
             value: ValueParams::default(),
         }
     }
-}
-
-/// The viability of the cached plan this round (the frozen `FieldPlanner`
-/// semantics, re-stated for the value-ranked candidate).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum PlanStatus {
-    Active,
-    Complete,
-    Invalid,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -89,8 +78,8 @@ pub struct BuilderCore {
     params: CoreParams,
     rng: BotRng,
     ledger: HackLedger,
-    /// The chosen plan (possibly stale).
-    plan: Option<FieldCandidate>,
+    geometry: crate::geometry::LinkGeometry,
+    pub threats: crate::opponent::ThreatIndex,
     /// The plan validated for THIS round (`None` = fallback mode).
     active: Option<FieldCandidate>,
     next_search_round: u32,
@@ -115,7 +104,8 @@ impl BuilderCore {
             params,
             rng: BotRng::new(bot_seed, faction),
             ledger: HackLedger::new(),
-            plan: None,
+            geometry: Default::default(),
+            threats: Default::default(),
             active: None,
             next_search_round: 1,
             second: None,
@@ -155,12 +145,17 @@ impl BuilderCore {
     /// viable triangle, a seeded rotation over the map's portals.
     pub fn choose_spawns(
         &mut self,
-        cfg: &GameConfig,
         map: &MapDefinition,
         roster: &[AgentId],
     ) -> Vec<(AgentId, Coord)> {
+        let cfg = &self.cfg;
         let obs = Self::map_observation(map);
-        let candidates = field_candidates(&obs, self.faction, cfg, &self.params.value);
+        self.geometry.refresh(&obs, self.faction, cfg);
+        let candidates = self.geometry.field_candidates(
+            &obs,
+            self.faction,
+            self.params.value.max_field_candidates,
+        );
         self.best_pending_area2 = candidates.first().map(|c| c.area2).unwrap_or(0);
         let picked = pick_near_equal(
             &candidates,
@@ -169,7 +164,6 @@ impl BuilderCore {
             &mut self.rng,
         )
         .copied();
-        self.plan = picked;
         self.active = picked;
         let jitter = self.params.spawn_jitter_cm.max(0);
         let (width, height) = (cfg.map_width_cm, cfg.map_height_cm);
@@ -217,123 +211,62 @@ impl BuilderCore {
         }
     }
 
-    fn status(&self, plan: &FieldCandidate, obs: &Observation) -> PlanStatus {
-        let [a, b, c] = plan.vertices;
-        let enemy = owners(self.faction).1;
-        let mut complete = true;
-        for (source, target) in [(a, b), (a, c), (b, c)] {
-            let link_id =
-                arena_core::types::LinkId::new(source, target).expect("distinct plan vertices");
-            match obs.links.iter().find(|l| l.id == link_id) {
-                Some(link) if link.faction == self.faction => continue,
-                Some(_) => return PlanStatus::Invalid,
-                None => {
-                    complete = false;
-                    let owner_of = |id: PortalId| common::portal(obs, id).owner;
-                    if owner_of(source) == enemy || owner_of(target) == enemy {
-                        return PlanStatus::Invalid;
-                    }
-                    let (ps, pt) = (
-                        common::portal(obs, source).position,
-                        common::portal(obs, target).position,
-                    );
-                    let crossed = obs.links.iter().any(|l| {
-                        let (u, v) = (
-                            common::portal(obs, l.id.min).position,
-                            common::portal(obs, l.id.max).position,
-                        );
-                        let shared = l.id.contains(source) || l.id.contains(target);
-                        !shared && arena_core::geometry::segments_intersect(ps, pt, u, v)
-                    });
-                    if crossed {
-                        return PlanStatus::Invalid;
-                    }
-                }
-            }
-        }
-        if complete {
-            PlanStatus::Complete
-        } else {
-            PlanStatus::Active
-        }
-    }
-
-    /// The replan discipline (frozen `FieldPlanner` semantics): COMPLETE and
-    /// INVALID replan immediately; only a FAILED search is throttled.
+    /// Reuse one shortlist when both plans need replacing. Only an
+    /// unsuccessful search delays the next attempt.
     pub fn refresh(&mut self, obs: &Observation) {
-        let status = match &self.plan {
-            Some(plan) => self.status(plan, obs),
-            None => PlanStatus::Invalid,
+        self.geometry.refresh(obs, self.faction, &self.cfg);
+        self.threats = crate::opponent::ThreatIndex::build(
+            &obs.events,
+            obs.round,
+            self.faction.opposite(),
+            self.params.value.threat_window_rounds,
+        );
+        let viable = |plan: &FieldCandidate| self.geometry.is_active(obs, self.faction, plan);
+        let search = || {
+            rank_field_candidates(
+                &self.geometry,
+                &self.threats,
+                obs,
+                self.faction,
+                &self.cfg,
+                &self.params.value,
+            )
         };
-        match status {
-            PlanStatus::Active => self.active = self.plan,
-            PlanStatus::Complete | PlanStatus::Invalid => {
-                let due = status == PlanStatus::Complete || obs.round >= self.next_search_round;
-                if due {
-                    let ranked =
-                        rank_field_candidates(obs, self.faction, &self.cfg, &self.params.value);
-                    self.best_pending_area2 = ranked.first().map(|(_, c)| c.area2).unwrap_or(0);
-                    match pick_near_equal(
-                        &ranked,
-                        |(value, _)| *value,
-                        self.params.near_equal_permille,
-                        &mut self.rng,
-                    )
-                    .map(|(_, candidate)| *candidate)
-                    {
-                        Some(candidate) => {
-                            self.plan = Some(candidate);
-                            self.next_search_round = obs.round;
-                        }
-                        None => {
-                            self.plan = None;
-                            self.next_search_round = obs.round + self.params.replan_retry_rounds;
-                        }
-                    }
-                }
-                self.active = match &self.plan {
-                    Some(plan) if self.status(plan, obs) == PlanStatus::Active => Some(*plan),
-                    _ => None,
-                };
+        let mut ranked = None;
+        if !self.active.as_ref().is_some_and(viable) && obs.round >= self.next_search_round {
+            let candidates = ranked.get_or_insert_with(search);
+            self.best_pending_area2 = candidates.first().map_or(0, |(_, c)| c.area2);
+            self.active = pick_near_equal(
+                candidates,
+                |(value, _)| *value,
+                self.params.near_equal_permille,
+                &mut self.rng,
+            )
+            .map(|(_, candidate)| *candidate);
+            if self.active.is_none() {
+                self.next_search_round = obs.round + self.params.replan_retry_rounds;
             }
         }
-        self.refresh_second(obs);
-    }
 
-    /// The second-plan discipline: in plan mode with the discount
-    /// enabled, keep a SECOND active candidate for the agents the primary
-    /// triangle cannot employ. COMPLETE (the surplus built it) and INVALID
-    /// re-derive immediately; a failed search is throttled by the same
-    /// retry as the primary. Fallback mode clears it (the fallback spread
-    /// already serves every agent). Deterministic: the best non-crossing
-    /// candidate by (value, vertices) — no RNG, so mirror factions stay
-    /// seed-symmetric.
-    fn refresh_second(&mut self, obs: &Observation) {
-        if self.params.second_plan_discount_permille == 0 || self.active.is_none() {
+        if self.active.is_none() || self.params.second_plan_discount_permille == 0 {
             self.second = None;
             self.next_second_search_round = obs.round;
             return;
         }
-        let second_active = self
-            .second
-            .is_some_and(|second| self.status(&second, obs) == PlanStatus::Active);
-        if second_active && self.second != self.active {
+        if self.second != self.active && self.second.as_ref().is_some_and(viable) {
             return;
         }
-        if obs.round < self.next_second_search_round {
-            return;
-        }
-        let ranked = rank_field_candidates(obs, self.faction, &self.cfg, &self.params.value);
-        let picked = ranked
-            .iter()
-            .filter(|(_, candidate)| {
-                Some(candidate) != self.active.as_ref() && !self.crosses_plan(obs, candidate)
-            })
-            .find(|(_, candidate)| self.status(candidate, obs) == PlanStatus::Active)
-            .map(|(_, candidate)| *candidate);
-        self.second = picked;
-        if picked.is_none() {
-            self.next_second_search_round = obs.round + self.params.replan_retry_rounds;
+        if obs.round >= self.next_second_search_round {
+            self.second = ranked
+                .get_or_insert_with(search)
+                .iter()
+                .map(|(_, candidate)| *candidate)
+                .find(|candidate| {
+                    Some(*candidate) != self.active && !self.crosses_plan(obs, candidate)
+                });
+            if self.second.is_none() {
+                self.next_second_search_round = obs.round + self.params.replan_retry_rounds;
+            }
         }
     }
 
@@ -424,7 +357,14 @@ impl BuilderCore {
         let Some(plan) = &self.active else {
             return requests;
         };
-        let base = field_value(obs, self.faction, &self.cfg, &self.params.value, plan);
+        let base = field_value(
+            obs,
+            self.faction,
+            &self.cfg,
+            &self.params.value,
+            &self.threats,
+            plan,
+        );
         let per_round = plan.area2;
         // The second plan's discounted base: its stations rank strictly
         // below comparable primary stations but far above any fallback. A
@@ -432,7 +372,14 @@ impl BuilderCore {
         // idle rather than build a candidate whose setup outlasts its
         // value).
         let second_base = self.second.map_or(0, |candidate| {
-            let raw = field_value(obs, self.faction, &self.cfg, &self.params.value, &candidate);
+            let raw = field_value(
+                obs,
+                self.faction,
+                &self.cfg,
+                &self.params.value,
+                &self.threats,
+                &candidate,
+            );
             (raw as i128 * self.params.second_plan_discount_permille as i128 / 1000)
                 .clamp(i64::MIN as i128, i64::MAX as i128) as i64
         });
@@ -918,13 +865,7 @@ impl BuilderCore {
                         )
                     })
                     .collect();
-                let income = crate::value::attack_income_per_round(
-                    obs,
-                    self.faction,
-                    &self.cfg,
-                    &self.params.value,
-                    portal,
-                );
+                let income = self.attack_income(obs, portal);
                 if crate::value::strike_value(
                     &economy,
                     income,
@@ -945,13 +886,7 @@ impl BuilderCore {
                 .collect();
             if !rescue_targets.is_empty() {
                 let economy = self.economy(obs);
-                let defense = crate::value::DefenseModel::new(
-                    obs,
-                    self.faction,
-                    &self.cfg,
-                    &self.params.value,
-                    &economy,
-                );
+                let defense = self.defense_model(obs, &economy);
                 for portal in rescue_targets {
                     let team: Vec<_> = combat_grants
                         .iter()
@@ -1100,6 +1035,31 @@ impl BuilderCore {
                 out.insert(agent.agent, CommandList::from_ordered(commands));
             }
         }
+    }
+
+    pub fn attack_income(&self, obs: &Observation, portal: PortalId) -> u128 {
+        crate::value::attack_income_per_round(
+            obs,
+            self.faction,
+            &self.geometry,
+            &self.params.value,
+            portal,
+        )
+    }
+
+    pub fn defense_model<'a>(
+        &'a self,
+        obs: &'a Observation,
+        economy: &'a Economy,
+    ) -> crate::value::DefenseModel<'a> {
+        crate::value::DefenseModel::new(
+            obs,
+            self.faction,
+            &self.cfg,
+            &self.params.value,
+            economy,
+            &self.threats,
+        )
     }
 
     /// The faction this core plays.
