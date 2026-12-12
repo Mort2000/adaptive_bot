@@ -33,7 +33,8 @@ impl ThreatIndex {
                     // only full rounds of ownership count toward damage rate.
                     attacked.insert(portal);
                     if last_change.get(&portal) != Some(&event.round) {
-                        index.sieges.entry(portal).or_insert((0, event.round)).0 += 1;
+                        let (hits, _) = index.sieges.entry(portal).or_insert((0, event.round));
+                        *hits += 1;
                     }
                 }
                 _ => {}

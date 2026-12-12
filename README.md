@@ -17,7 +17,13 @@ cargo build --release --locked --manifest-path ../server/Cargo.toml
   --matches 2 --maps 1 --seed 12648430
 ```
 
-每次运行需指定新的输出目录。用 [Tactical Replay](../server/viewer/app/README.md) 打开其中的 `.iarp` 回放。
+每次运行需指定新的输出目录。用 [Tactical Replay](../server/viewer/app/README.md) 打开其中的 `.iarp` 回放。赛后可生成计时报告。
+
+```sh
+../server/target/release/arena-runner timing-report --out runs/adaptive-demo > /dev/null
+```
+
+查看 `runs/adaptive-demo/timing.json` 中的 `server_receipts`。按场次、阵营和轮次分组，取组内最大的 `received_at_ms`，即可比较每轮最后一条动作流的到达时间。这个值包含进程调度和通信开销。没有提交记录的轮次应单独统计。
 
 当前[默认配置](../server/docs/spec/rules/06-configuration.md)为 800 轮、120 个 Portal、8000 m 最大链距。策略读取服务端下发的 `GameConfig`。开发时可用 `--rounds 50` 缩短比赛。`--fast` 将决策窗口压到 40 ms，仅用于协议冒烟。
 
